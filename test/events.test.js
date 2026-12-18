@@ -372,6 +372,55 @@ test('poller survives a per-repo API failure and continues with other repos', as
   assert.deepEqual(filtered.errors, []);
 });
 
+test('poller retries a failed inbox write after restart without skipping the update', async (t) => {
+  const dir = tempDir(t);
+  const mock = await startMockGitHub();
+  t.after(() => mock.close());
+  const startedAt = '2026-02-01T00:00:00.000Z';
+  mock.seedIssue(REPO, { number: 1, title: 'First', state: 'open', updated_at: startedAt });
+  const { poller, store } = makePoller(t, { dir, mock });
+  await poller.pollOnce({ baseline: false });
+  const before = poller.watermarks().repos[REPO];
+
+  const updatedAt = isoShift(startedAt, 60_000);
+  mock.updateIssue(REPO, 1, { updated_at: updatedAt });
+  t.mock.method(store, '_write', () => {
+    throw new Error('inbox write failed');
+  });
+  const failed = await poller.pollOnce();
+  assert.deepEqual(failed.errors, [{ repo: REPO, error: 'inbox write failed' }]);
+  assert.equal(store.list().length, 0);
+  assert.deepEqual(poller.watermarks().repos[REPO], before);
+
+  const retry = makePoller(t, { dir, mock });
+  assert.equal((await retry.poller.pollOnce()).added, 1);
+  assert.equal(retry.store.list()[0].at, updatedAt);
+  assert.equal((await retry.poller.pollOnce()).added, 0);
+  assert.equal(retry.store.list().length, 1);
+});
+
+test('replaying a stored event after a watermark write failure keeps one inbox entry', async (t) => {
+  const dir = tempDir(t);
+  const mock = await startMockGitHub();
+  t.after(() => mock.close());
+  const { poller, store } = makePoller(t, { dir, mock });
+  await poller.pollOnce({ baseline: false });
+
+  mock.seedIssue(REPO, { number: 1, title: 'New', state: 'open', updated_at: '2026-02-01T00:00:00.000Z' });
+  t.mock.method(poller, '_saveWatermarks', () => {
+    throw new Error('watermark write failed');
+  });
+  await assert.rejects(poller.pollRepo(REPO), /watermark write failed/);
+  assert.equal(store.list().length, 1);
+
+  const retry = makePoller(t, { dir, mock });
+  const result = await retry.poller.pollOnce();
+  assert.deepEqual(result.errors, []);
+  assert.equal(result.added, 0);
+  assert.equal(retry.store.list().length, 1);
+  assert.equal(retry.poller.watermarks().repos[REPO].issues[1], '2026-02-01T00:00:00.000Z');
+});
+
 test('poller persists watermarks across instances, so re-priming is skipped', async (t) => {
   const dir = tempDir(t);
   const mock = await startMockGitHub();
